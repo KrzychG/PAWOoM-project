@@ -1,60 +1,72 @@
-import os
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request, Response, status
-from pydantic import BaseModel, Field
-from typing import List
+import os
+from typing import Annotated, List
 
-from app.database import Base, make_database
+from fastapi import FastAPI, HTTPException, Path, Request, Response, status
+
+from app import db_models
 from app.cache import JsonCache
+from app.database import Base, make_database
+from app.models import BikeSchema, UpdateStatusSchema
 from app.repository import BikeRepository
 
-class BikeSchema(BaseModel):
-    id: str = Field(..., min_length=3, max_length=10)
-    model: str = Field(..., min_length=2)
-    status: str = Field("free")
+ALLOWED_STATUSES = ("free", "rented", "service")
 
-    class Config:
-        from_attributes = True
 
-class UpdateStatusSchema(BaseModel):
-    status: str = Field(...)
+def _build_redis_client():
+    import redis
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
+
+    common_kwargs = {
+        "decode_responses": True,
+        "socket_connect_timeout": 0.5,
+        "socket_timeout": 0.5,
+        "retry": Retry(NoBackoff(), 0),
+    }
+
+    redis_url = os.getenv("REDIS_URL")
+    if redis_url:
+        return redis.Redis.from_url(redis_url, **common_kwargs)
+
+    redis_host = os.getenv("REDIS_HOST", "127.0.0.1")
+    redis_port = int(os.getenv("REDIS_PORT", "6379"))
+    return redis.Redis(host=redis_host, port=redis_port, **common_kwargs)
+
 
 def create_app(database_url=None, redis_client=None):
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db_url = database_url or os.getenv("DATABASE_URL", "sqlite:///./app.db")
         engine, sessions = make_database(db_url)
-        
-        Base.metadata.create_all(engine)
-        
-        repo = BikeRepository(sessions)
-        repo.seed_initial_data()
-        
-        app.state.engine = engine
-        app.state.repository = repo
-        
-        # Automatyczne wykrywanie hosta Redisa w sieci Docker Compose
-        redis_host = os.getenv("REDIS_HOST", "redis")
-        
-        if redis_client is None:
-            import redis
-            actual_client = redis.Redis(
-                host=redis_host,
-                port=6379,
-                decode_responses=True,
-                socket_timeout=1.0
+        actual_client = None
+        try:
+            Base.metadata.create_all(engine)
+
+            repo = BikeRepository(sessions)
+            repo.seed_initial_data()
+
+            actual_client = redis_client if redis_client is not None else _build_redis_client()
+            prefix = os.getenv("CACHE_PREFIX", "lab2:bike-rental-service")
+            ttl = int(os.getenv("CACHE_TTL_SECONDS", "60"))
+
+            app.state.engine = engine
+            app.state.repository = repo
+            app.state.cache = JsonCache(
+                actual_client,
+                prefix=prefix,
+                ttl=ttl,
+                resource_name="bike",
             )
-        else:
-            actual_client = redis_client
-        
-        prefix = os.getenv("CACHE_PREFIX", "lab2:album12345:bike-rental-service")
-        ttl = int(os.getenv("CACHE_TTL_SECONDS", "60"))
-        
-        app.state.cache = JsonCache(actual_client, prefix=prefix, ttl=ttl, resource_name="bike")
-        app.state.redis = actual_client
-        
-        yield
-        engine.dispose()
+            app.state.redis = actual_client
+
+            yield
+        finally:
+            try:
+                if actual_client is not None:
+                    actual_client.close()
+            finally:
+                engine.dispose()
 
     app = FastAPI(title="Bike Rental Service", version="2.0.0", lifespan=lifespan)
 
@@ -67,47 +79,66 @@ def create_app(database_url=None, redis_client=None):
         return request.app.state.repository.get_all()
 
     @app.get("/bikes/{bike_id}", response_model=BikeSchema)
-    def get_bike_by_id(bike_id: str, request: Request, response: Response):
+    def get_bike_by_id(
+        bike_id: Annotated[str, Path(min_length=3, max_length=10, description="Identyfikator roweru")],
+        request: Request,
+        response: Response,
+    ):
         cache = request.app.state.cache
         repo = request.app.state.repository
-        
+
         cached, source = cache.get(bike_id)
         if cached is not None:
             response.headers["X-Cache"] = source
             return cached
-            
+
         result = repo.get(bike_id)
         if result is None:
-            raise HTTPException(status_code=404, detail="Nie znaleziono roweru o podanym ID.")
-            
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Nie znaleziono roweru o podanym ID.",
+            )
+
         payload = BikeSchema.model_validate(result).model_dump(mode="json")
-        if source != "BYPASS":
-            cache.put(bike_id, payload)
-            
+        if source != "BYPASS" and not cache.put(bike_id, payload):
+            source = "BYPASS"
+
         response.headers["X-Cache"] = source
         return payload
 
     @app.patch("/bikes/{bike_id}/status", response_model=BikeSchema)
-    def update_bike_status(bike_id: str, payload: UpdateStatusSchema, request: Request):
+    def update_bike_status(
+        bike_id: Annotated[str, Path(min_length=3, max_length=10, description="Identyfikator roweru")],
+        payload: UpdateStatusSchema,
+        request: Request,
+    ):
         repo = request.app.state.repository
         cache = request.app.state.cache
-        
-        allowed_statuses = ["free", "rented", "service"]
-        if payload.status not in allowed_statuses:
+
+        if payload.status not in ALLOWED_STATUSES:
             raise HTTPException(
                 status_code=422,
-                detail=f"Nieprawidłowy status. Dozwolone to: {allowed_statuses}"
+                detail=f"Nieprawidłowy status. Dozwolone to: {list(ALLOWED_STATUSES)}",
             )
-            
+
         try:
             updated = repo.update_status(bike_id, payload.status)
         except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc))
-            
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+
         # Unieważnienie klucza po udanym zatwierdzeniu transakcji bazy danych
         cache.delete(bike_id)
         return BikeSchema.model_validate(updated)
 
     return app
+
+
+app = create_app()
