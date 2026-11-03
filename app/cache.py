@@ -19,7 +19,7 @@ class JsonCache:
         try:
             key = self._make_key(resource_id)
             data = self.client.get(key)
-            if data:
+            if data is not None:
                 if isinstance(data, bytes):
                     data = data.decode('utf-8')
                 return json.loads(data), "HIT"
@@ -53,6 +53,7 @@ class JsonCache:
 class MemoryRedis:
     def __init__(self):
         self.storage = {}
+        self.ttls = {}
         self.down = False
 
     def get(self, key: str):
@@ -64,12 +65,13 @@ class MemoryRedis:
         if self.down:
             raise RuntimeError("Redis connection timeout")
         self.storage[key] = value
+        self.ttls[key] = ttl
 
     def delete(self, key: str):
         if self.down:
             raise RuntimeError("Redis connection timeout")
-        if key in self.storage:
-            del self.storage[key]
+        self.storage.pop(key, None)
+        self.ttls.pop(key, None)
 
     def ping(self):
         if self.down:

@@ -29,7 +29,8 @@ class BikeRepository:
                     raise ValueError("Rower jest już obecnie wypożyczony.")
                     
                 row.status = new_status
-                return {"id": row.id, "model": row.model, "status": row.status}
+                result = {"id": row.id, "model": row.model, "status": row.status}
+            return result
 
     def seed_initial_data(self):
         with self.session_factory() as session:

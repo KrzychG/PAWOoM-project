@@ -1,8 +1,13 @@
 from contextlib import asynccontextmanager
+import logging
 import os
 from typing import Annotated, List
 
 from fastapi import FastAPI, HTTPException, Path, Request, Response, status
+from fastapi.responses import JSONResponse
+from redis.exceptions import RedisError
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import db_models
 from app.cache import JsonCache
@@ -10,6 +15,7 @@ from app.database import Base, make_database
 from app.models import BikeSchema, UpdateStatusSchema
 from app.repository import BikeRepository
 
+logger = logging.getLogger(__name__)
 ALLOWED_STATUSES = ("free", "rented", "service")
 
 
@@ -74,6 +80,33 @@ def create_app(database_url=None, redis_client=None):
     def health_check():
         return {"status": "ok", "service": "bike-rental-service"}
 
+    @app.get("/ready")
+    def readiness(request: Request):
+        try:
+            with request.app.state.engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+            db_ok = True
+        except SQLAlchemyError:
+            db_ok = False
+
+        try:
+            cache_ok = bool(request.app.state.redis.ping())
+        except (RedisError, RuntimeError, OSError):
+            cache_ok = False
+
+        readiness_status = "ok" if (db_ok and cache_ok) else ("degraded" if db_ok else "error")
+        status_code = status.HTTP_200_OK if db_ok else status.HTTP_503_SERVICE_UNAVAILABLE
+
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "service": "bike-rental-service",
+                "status": readiness_status,
+                "database": "ok" if db_ok else "down",
+                "cache": "ok" if cache_ok else "down",
+            },
+        )
+
     @app.get("/bikes", response_model=List[BikeSchema])
     def get_all_bikes(request: Request):
         return request.app.state.repository.get_all()
@@ -89,6 +122,7 @@ def create_app(database_url=None, redis_client=None):
 
         cached, source = cache.get(bike_id)
         if cached is not None:
+            logger.info("Cache %s for bike_id=%s", source, bike_id)
             response.headers["X-Cache"] = source
             return cached
 
@@ -103,6 +137,7 @@ def create_app(database_url=None, redis_client=None):
         if source != "BYPASS" and not cache.put(bike_id, payload):
             source = "BYPASS"
 
+        logger.info("Cache %s for bike_id=%s", source, bike_id)
         response.headers["X-Cache"] = source
         return payload
 
@@ -133,6 +168,12 @@ def create_app(database_url=None, redis_client=None):
                 status_code=status.HTTP_409_CONFLICT,
                 detail=str(exc),
             ) from exc
+
+        if updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Nie znaleziono roweru o podanym ID.",
+            )
 
         # Unieważnienie klucza po udanym zatwierdzeniu transakcji bazy danych
         cache.delete(bike_id)
