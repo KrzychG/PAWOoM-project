@@ -8,6 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Kopiujemy kod aplikacji
 COPY ./app ./app
+COPY ./shared ./shared
 
 # Domyślny port dla FastAPI
 EXPOSE 8101

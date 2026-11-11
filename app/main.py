@@ -14,6 +14,7 @@ from app.cache import JsonCache
 from app.database import Base, make_database
 from app.models import BikeSchema, UpdateStatusSchema
 from app.repository import BikeRepository
+from shared.eureka import build_eureka_client
 
 logger = logging.getLogger(__name__)
 ALLOWED_STATUSES = ("free", "rented", "service")
@@ -40,9 +41,15 @@ def _build_redis_client():
     return redis.Redis(host=redis_host, port=redis_port, **common_kwargs)
 
 
-def create_app(database_url=None, redis_client=None):
+def create_app(database_url=None, redis_client=None, eureka_client=None):
+    client = (
+        eureka_client
+        if eureka_client is not None
+        else build_eureka_client("BIKE-RENTAL-SERVICE", 8101)
+    )
+
     @asynccontextmanager
-    async def lifespan(app: FastAPI):
+    async def storage_lifespan(app: FastAPI):
         db_url = database_url or os.getenv("DATABASE_URL", "sqlite:///./app.db")
         engine, sessions = make_database(db_url)
         actual_client = None
@@ -74,7 +81,17 @@ def create_app(database_url=None, redis_client=None):
             finally:
                 engine.dispose()
 
-    app = FastAPI(title="Bike Rental Service", version="2.0.0", lifespan=lifespan)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with storage_lifespan(app):
+            app.state.eureka_client = client
+            try:
+                await client.start()
+                yield
+            finally:
+                await client.stop()
+
+    app = FastAPI(title="Bike Rental Service", version="3.0.0", lifespan=lifespan)
 
     @app.get("/health", status_code=status.HTTP_200_OK)
     def health_check():
