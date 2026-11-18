@@ -1,0 +1,45 @@
+server:
+  # nasluch tylko lokalnie
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${GATEWAY_PORT:8080}
+
+spring:
+  application:
+    name: api-gateway
+  cloud:
+    gateway:
+      server:
+        webflux:
+          discovery:
+            locator:
+              # wylaczone automatyczne trasy z eureki
+              enabled: false
+          httpclient:
+            connect-timeout: 1000
+            # wiecej niz 3s z payment service zeby zdazyl zwrocic 503
+            response-timeout: 5s
+          default-filters:
+            # naglowek potwierdzajacy przejscie przez bramke
+            - AddResponseHeader=X-Gateway, lab4
+          routes:
+            - id: bikes
+              uri: lb://BIKE-RENTAL-SERVICE
+              predicates:
+                - Path=/api/bikes,/api/bikes/**
+              filters:
+                # ucina pierwszy segment /api ze sciezki
+                - StripPrefix=1
+            - id: payments
+              uri: lb://PAYMENT-SERVICE
+              predicates:
+                - Path=/api/payments,/api/payments/**
+              filters:
+                - StripPrefix=1
+
+eureka:
+  client:
+    # bramka tylko pobiera adresy z eureki bez wlasnej rejestracji
+    register-with-eureka: false
+    fetch-registry: true
+    service-url:
+      defaultZone: ${GATEWAY_EUREKA_URL:http://127.0.0.1:8761/eureka/}

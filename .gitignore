@@ -224,3 +224,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# Spring Cloud Gateway lab4
+gateway/target/
