@@ -4,6 +4,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.cache import MemoryRedis
 from app.main import create_app
+from shared.messaging import InMemoryEventBroker
 
 
 @pytest.fixture
@@ -23,6 +24,7 @@ def test_persistence_across_app_restarts(setup_env):
         database_url=db_url,
         redis_client=fake_redis,
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
     with TestClient(app1) as client1:
         response = client1.patch("/bikes/BIKE-01/status", json={"status": "rented"})
@@ -34,6 +36,7 @@ def test_persistence_across_app_restarts(setup_env):
         database_url=db_url,
         redis_client=MemoryRedis(),
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
     with TestClient(app2) as client2:
         response = client2.get("/bikes/BIKE-01")
@@ -54,6 +57,7 @@ def test_cache_aside_miss_then_hit(setup_env, monkeypatch):
         database_url=db_url,
         redis_client=fake_redis,
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
 
     with TestClient(app) as client:
@@ -92,6 +96,7 @@ def test_cache_invalidation_after_update(setup_env):
         database_url=db_url,
         redis_client=fake_redis,
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
 
     with TestClient(app) as client:
@@ -122,6 +127,7 @@ def test_cache_failure_handling_bypass(setup_env):
         database_url=db_url,
         redis_client=fake_redis,
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
 
     with TestClient(app) as client:
@@ -151,6 +157,7 @@ def test_stale_cache_after_failed_invalidation(setup_env):
         database_url=db_url,
         redis_client=fake_redis,
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
 
     with TestClient(app1) as client:
@@ -178,6 +185,7 @@ def test_stale_cache_after_failed_invalidation(setup_env):
         database_url=db_url,
         redis_client=MemoryRedis(),
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
     with TestClient(app2) as client2:
         fresh_read = client2.get("/bikes/BIKE-01")
@@ -193,6 +201,7 @@ def test_rejected_operation_rolls_back_and_keeps_cache(setup_env):
         database_url=db_url,
         redis_client=fake_redis,
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
 
     with TestClient(app1) as client:
@@ -213,6 +222,7 @@ def test_rejected_operation_rolls_back_and_keeps_cache(setup_env):
         database_url=db_url,
         redis_client=MemoryRedis(),
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
     with TestClient(app2) as client2:
         db_read = client2.get("/bikes/BIKE-02")
@@ -228,6 +238,7 @@ def test_not_found_is_not_cached(setup_env):
         database_url=db_url,
         redis_client=fake_redis,
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
 
     with TestClient(app) as client:
@@ -243,6 +254,7 @@ def test_readiness_endpoint(setup_env, monkeypatch):
         database_url=db_url,
         redis_client=fake_redis,
         eureka_client=eureka_factory(),
+        event_broker=InMemoryEventBroker(),
     )
 
     with TestClient(app) as client:

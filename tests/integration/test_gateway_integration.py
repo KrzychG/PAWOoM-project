@@ -125,3 +125,46 @@ def test_domain_404_vs_unknown_gateway_route_404(client):
     internal_health = client.get("/api/health")
     assert internal_health.status_code == 404
     assert "x-gateway" not in internal_health.headers
+
+
+# pelny przeplyw asynchroniczny przez bramke od oplaty do konsumpcji zdarzenia
+def test_async_charge_and_consume_through_gateway(client):
+    before = client.get("/api/bikes/BIKE-01")
+    assert before.status_code == 200
+    original_status = before.json()["status"]
+
+    rent_res = client.patch("/api/bikes/BIKE-01/status", json={"status": "rented"})
+    assert rent_res.status_code == 200
+
+    try:
+        charge_res = client.post(
+            "/api/payments/charge",
+            json={
+                "user_id": "usr_gw_lab5",
+                "bike_id": "BIKE-01",
+                "duration_minutes": 15,
+            },
+        )
+        assert charge_res.status_code == 201
+        assert charge_res.headers.get("x-gateway") == "lab4"
+        tx_id = charge_res.json()["transaction_id"]
+
+        consume_res = client.post("/api/bikes/consume-events")
+        assert consume_res.status_code == 200
+        assert consume_res.headers.get("x-gateway") == "lab4"
+        assert consume_res.json()["consumed_messages"] >= 1
+        assert consume_res.json()["unique_events_processed"] >= 1
+
+        after_bike = client.get("/api/bikes/BIKE-01")
+        assert after_bike.status_code == 200
+        assert after_bike.json()["status"] == "free"
+
+        events_res = client.get("/api/bikes/BIKE-01/events")
+        assert events_res.status_code == 200
+        assert events_res.headers.get("x-gateway") == "lab4"
+        events_body = events_res.json()
+        assert events_body["rides_count"] >= 1
+        assert any(item["transaction_id"] == tx_id for item in events_body["events"])
+    finally:
+        if original_status != "free":
+            client.patch("/api/bikes/BIKE-01/status", json={"status": original_status})

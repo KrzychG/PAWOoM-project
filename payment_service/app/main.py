@@ -1,7 +1,9 @@
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import os
 from typing import Annotated, List
 from urllib.error import HTTPError, URLError
+import uuid
 
 from fastapi import FastAPI, HTTPException, Path, Query, Request, status
 
@@ -12,7 +14,9 @@ from payment_service.app.models import (
     TariffsSchema,
 )
 from shared.eureka import build_eureka_client
+from shared.messaging import BrokerUnavailableError, RabbitEventBroker
 
+ROUTING_KEY = "ride.charged"
 UNLOCK_FEE = 2.0
 TARIFF_RATES = {
     "standard": 0.5,
@@ -65,24 +69,29 @@ async def _fetch_bike_details(eureka_client, bike_service_name: str, bike_id: st
     return result
 
 
-def create_app(eureka_client=None) -> FastAPI:
+def create_app(eureka_client=None, event_broker=None) -> FastAPI:
     client = (
         eureka_client
         if eureka_client is not None
         else build_eureka_client("PAYMENT-SERVICE", 8102)
     )
+    broker = event_broker if event_broker is not None else RabbitEventBroker()
     bike_service_name = os.getenv("BIKE_SERVICE_NAME", "BIKE-RENTAL-SERVICE")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.eureka_client = client
+        app.state.event_broker = broker
         app.state.bike_service_name = bike_service_name
         app.state.transactions = []
         try:
             await client.start()
             yield
         finally:
-            await client.stop()
+            try:
+                await client.stop()
+            finally:
+                broker.close()
 
     app = FastAPI(title="Payment Service", version="1.0.0", lifespan=lifespan)
 
@@ -133,10 +142,18 @@ def create_app(eureka_client=None) -> FastAPI:
             request.app.state.bike_service_name,
             payload.bike_id,
         )
+        # rower w serwisie nie powinien przejsc dalej ani wysylac zdarzenia
+        if bike.get("status") == "service":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Nie można rozliczyć przejazdu dla roweru wycofanego do serwisu.",
+            )
+
         tariff, _, amount = _calculate_cost(bike["model"], payload.duration_minutes)
         tx_number = len(request.app.state.transactions) + 1
+        tx_id = f"tx_{tx_number:04d}"
         transaction = {
-            "transaction_id": f"tx_{tx_number:04d}",
+            "transaction_id": tx_id,
             "user_id": payload.user_id,
             "bike_id": bike["id"],
             "bike_model": bike["model"],
@@ -146,6 +163,27 @@ def create_app(eureka_client=None) -> FastAPI:
             "currency": "PLN",
             "status": "completed",
         }
+        event = {
+            "event_id": f"evt-{uuid.uuid4().hex[:12]}",
+            "event_type": "RideCharged",
+            "transaction_id": tx_id,
+            "user_id": payload.user_id,
+            "bike_id": bike["id"],
+            "bike_model": bike["model"],
+            "duration_minutes": payload.duration_minutes,
+            "tariff": tariff,
+            "amount": amount,
+            "currency": "PLN",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            request.app.state.event_broker.publish(ROUTING_KEY, event)
+        except BrokerUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Broker RabbitMQ jest niedostępny.",
+            ) from exc
+
         request.app.state.transactions.append(transaction)
         return transaction
 

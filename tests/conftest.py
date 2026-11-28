@@ -1,5 +1,7 @@
 import pytest
 
+from shared.messaging import InMemoryEventBroker
+
 
 class FakeEurekaClient:
     def __init__(self, response=None, error=None):
@@ -34,3 +36,9 @@ def anyio_backend():
 @pytest.fixture
 def fake_eureka_factory():
     return FakeEurekaClient
+
+
+# fabryka prostego brokera w pamieci do testow jednostkowych
+@pytest.fixture
+def fake_broker_factory():
+    return InMemoryEventBroker

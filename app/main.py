@@ -15,9 +15,12 @@ from app.database import Base, make_database
 from app.models import BikeSchema, UpdateStatusSchema
 from app.repository import BikeRepository
 from shared.eureka import build_eureka_client
+from shared.messaging import BrokerUnavailableError, RabbitEventBroker
 
 logger = logging.getLogger(__name__)
 ALLOWED_STATUSES = ("free", "rented", "service")
+QUEUE_NAME = "bike.payment-events"
+ROUTING_KEY = "ride.charged"
 
 
 def _build_redis_client():
@@ -41,12 +44,13 @@ def _build_redis_client():
     return redis.Redis(host=redis_host, port=redis_port, **common_kwargs)
 
 
-def create_app(database_url=None, redis_client=None, eureka_client=None):
+def create_app(database_url=None, redis_client=None, eureka_client=None, event_broker=None):
     client = (
         eureka_client
         if eureka_client is not None
         else build_eureka_client("BIKE-RENTAL-SERVICE", 8101)
     )
+    broker = event_broker if event_broker is not None else RabbitEventBroker()
 
     @asynccontextmanager
     async def storage_lifespan(app: FastAPI):
@@ -72,14 +76,24 @@ def create_app(database_url=None, redis_client=None, eureka_client=None):
                 resource_name="bike",
             )
             app.state.redis = actual_client
+            app.state.event_broker = broker
+
+            # deklaracja kolejki przy starcie zeby nie gubic zdarzen wyslanych przed pierwszym odbiorem
+            try:
+                broker.bind_queue(QUEUE_NAME, ROUTING_KEY)
+            except BrokerUnavailableError:
+                logger.warning("RabbitMQ niedostepny przy starcie aplikacji")
 
             yield
         finally:
             try:
-                if actual_client is not None:
-                    actual_client.close()
+                broker.close()
             finally:
-                engine.dispose()
+                try:
+                    if actual_client is not None:
+                        actual_client.close()
+                finally:
+                    engine.dispose()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -92,6 +106,17 @@ def create_app(database_url=None, redis_client=None, eureka_client=None):
                 await client.stop()
 
     app = FastAPI(title="Bike Rental Service", version="3.0.0", lifespan=lifespan)
+
+    def handle_ride_charged(event: dict) -> None:
+        event_id = str(event.get("event_id") or "")
+        bike_id = str(event.get("bike_id") or "")
+        if not event_id or not bike_id:
+            raise ValueError("Brak wymaganego pola event_id lub bike_id")
+
+        # zapis zdarzenia w bazie i usuniecie wpisu z cache dopiero po commicie
+        applied = app.state.repository.apply_ride_charged_event(event)
+        if applied:
+            app.state.cache.delete(bike_id)
 
     @app.get("/health", status_code=status.HTTP_200_OK)
     def health_check():
@@ -195,6 +220,42 @@ def create_app(database_url=None, redis_client=None, eureka_client=None):
         # Unieważnienie klucza po udanym zatwierdzeniu transakcji bazy danych
         cache.delete(bike_id)
         return BikeSchema.model_validate(updated)
+
+    @app.get("/bikes/{bike_id}/events")
+    def get_bike_events(
+        bike_id: Annotated[str, Path(min_length=3, max_length=10, description="Identyfikator roweru")],
+        request: Request,
+    ):
+        result = request.app.state.repository.get_bike_events(bike_id)
+        if result is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Nie znaleziono roweru o podanym ID.",
+            )
+        return result
+
+    @app.post("/bikes/consume-events")
+    def consume_bike_events(request: Request):
+        try:
+            consumed = request.app.state.event_broker.consume_available(
+                QUEUE_NAME, handle_ride_charged
+            )
+        except BrokerUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Broker RabbitMQ jest niedostępny.",
+            ) from exc
+        except (ValueError, LookupError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Nieprawidłowy ładunek zdarzenia: {exc}",
+            ) from exc
+
+        return {
+            "queue": QUEUE_NAME,
+            "consumed_messages": consumed,
+            "unique_events_processed": request.app.state.repository.count_processed_events(),
+        }
 
     return app
 

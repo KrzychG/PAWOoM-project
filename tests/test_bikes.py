@@ -6,13 +6,14 @@ from app.main import create_app
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch, fake_eureka_factory):
+def client(tmp_path, monkeypatch, fake_eureka_factory, fake_broker_factory):
     monkeypatch.setenv("CACHE_PREFIX", "lab1:test:bike-rental-service")
     db_url = f"sqlite:///{(tmp_path / 'test_bikes.db').as_posix()}"
     app = create_app(
         database_url=db_url,
         redis_client=MemoryRedis(),
         eureka_client=fake_eureka_factory(),
+        event_broker=fake_broker_factory(),
     )
     with TestClient(app) as test_client:
         yield test_client
