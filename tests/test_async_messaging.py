@@ -1,11 +1,13 @@
+from types import SimpleNamespace
 from urllib.error import HTTPError
 
 from fastapi.testclient import TestClient
+import pytest
 
 from app.cache import MemoryRedis
 from app.main import create_app as create_bike_app
 from payment_service.app.main import create_app as create_payment_app
-from shared.messaging import InMemoryEventBroker
+from shared.messaging import InMemoryEventBroker, RabbitEventBroker
 
 
 # oplata wysyla zdarzenie a usluga rowerowa aktualizuje stan i czysci cache
@@ -298,3 +300,53 @@ def test_invalid_event_payload_returns_422_and_preserves_message(
         assert res.status_code == 422
         assert len(broker._queues["bike.payment-events"]) == 1
         assert bike_client.get("/bikes/BIKE-01/events").json()["rides_count"] == 0
+
+
+# RabbitEventBroker przy blednym ladunku robi nack i nie zamienia ValueError w BrokerUnavailableError
+def test_rabbit_broker_nacks_and_preserves_payload_errors():
+    class FakeChannel:
+        def __init__(self):
+            self.nacked = []
+            self.acked = []
+
+        def exchange_declare(self, **kwargs):
+            pass
+
+        def queue_declare(self, **kwargs):
+            pass
+
+        def basic_get(self, queue, auto_ack=False):
+            return SimpleNamespace(delivery_tag=42), None, b'{"event_id": "evt_bad"}'
+
+        def basic_nack(self, delivery_tag, requeue=True):
+            self.nacked.append((delivery_tag, requeue))
+
+        def basic_ack(self, delivery_tag):
+            self.acked.append(delivery_tag)
+
+    class FakeConnection:
+        def __init__(self, channel):
+            self._channel = channel
+            self.is_open = True
+
+        def channel(self):
+            return self._channel
+
+        def close(self):
+            self.is_open = False
+
+    fake_channel = FakeChannel()
+    fake_connection = FakeConnection(fake_channel)
+    broker = RabbitEventBroker(amqp_url="amqp://unused")
+    broker._open_connection = lambda: fake_connection
+
+    def reject_missing_bike(event):
+        if not event.get("bike_id"):
+            raise ValueError("Missing bike_id")
+
+    with pytest.raises(ValueError, match="Missing bike_id"):
+        broker.consume_available("bike.payment-events", reject_missing_bike)
+
+    assert fake_channel.nacked == [(42, True)]
+    assert fake_channel.acked == []
+    assert fake_connection.is_open is False

@@ -1,0 +1,126 @@
+# serwer eureka i brama zostaja dostepne na localhost a reszta tylko w sieci dockera
+services:
+  eureka:
+    build:
+      context: ./eureka-server
+    ports:
+      - "127.0.0.1:8761:8761"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8761/actuator/health || wget -qO- http://127.0.0.1:8761/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    ports:
+      - "127.0.0.1:15672:15672"
+    expose:
+      - "5672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  bike-rental-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    expose:
+      - "8101"
+    environment:
+      SERVICE_NAME: BIKE-RENTAL-SERVICE
+      SERVICE_PORT: "8101"
+      INSTANCE_HOST: bike-rental-service
+      INSTANCE_IP: bike-rental-service
+      EUREKA_SERVER_URL: http://eureka:8761
+      DATABASE_URL: sqlite:////data/app.db
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/%2F
+      CACHE_PREFIX: lab6:bike-rental-service
+      CACHE_TTL_SECONDS: "60"
+    volumes:
+      - bike_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      eureka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  payment-service:
+    build:
+      context: .
+      dockerfile: payment_service/Dockerfile
+    expose:
+      - "8102"
+    environment:
+      SERVICE_NAME: PAYMENT-SERVICE
+      SERVICE_PORT: "8102"
+      INSTANCE_HOST: payment-service
+      INSTANCE_IP: payment-service
+      EUREKA_SERVER_URL: http://eureka:8761
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/%2F
+      BIKE_SERVICE_NAME: BIKE-RENTAL-SERVICE
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8102/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      eureka:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      bike-rental-service:
+        condition: service_healthy
+
+  api-gateway:
+    build:
+      context: ./gateway
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      GATEWAY_PORT: "8080"
+      GATEWAY_EUREKA_URL: http://eureka:8761/eureka/
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    depends_on:
+      eureka:
+        condition: service_healthy
+      bike-rental-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
+
+# trwaly wolumen przechowuje plik sqlite poza cyklem zycia kontenera
+volumes:
+  bike_data:

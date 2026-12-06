@@ -1,0 +1,14 @@
+.git
+.venv
+__pycache__
+.pytest_cache
+*.pyc
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+docs
+gateway
+eureka-server
+tests

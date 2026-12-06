@@ -228,3 +228,4 @@ __marimo__/
 
 # Spring Cloud Gateway lab4
 gateway/target/
+eureka-server/target/

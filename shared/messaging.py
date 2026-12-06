@@ -161,7 +161,7 @@ class RabbitEventBroker:
                     channel.basic_ack(delivery_tag=method_frame.delivery_tag)
                     processed += 1
             return processed
-        except BrokerUnavailableError:
+        except (BrokerUnavailableError, ValueError, LookupError):
             raise
         except Exception as exc:
             raise BrokerUnavailableError("Failed to consume from RabbitMQ") from exc

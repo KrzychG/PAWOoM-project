@@ -133,8 +133,12 @@ def test_async_charge_and_consume_through_gateway(client):
     assert before.status_code == 200
     original_status = before.json()["status"]
 
-    rent_res = client.patch("/api/bikes/BIKE-01/status", json={"status": "rented"})
-    assert rent_res.status_code == 200
+    if original_status == "service":
+        reset_res = client.patch("/api/bikes/BIKE-01/status", json={"status": "free"})
+        assert reset_res.status_code == 200
+    if original_status != "rented":
+        rent_res = client.patch("/api/bikes/BIKE-01/status", json={"status": "rented"})
+        assert rent_res.status_code == 200
 
     try:
         charge_res = client.post(
