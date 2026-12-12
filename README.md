@@ -16,8 +16,8 @@ Projekt realizuje przyrostowo architekturę mikrousługową systemu wypożyczaln
 Projekt realizowany **indywidualnie (1 osoba)**:
 
 - **Autor:** Krzysztof Hurniak, nr albumu: 131443
-  - **Mikrousługa 1 — `BIKE-RENTAL-SERVICE` ([app/main.py](app/main.py)):** zarządzanie flotą rowerów (`free`, `rented`, `service`), reguła biznesowa wypożyczeń (`409`), trwała baza SQLite, cache-aside w Redis, rejestracja w Eurece oraz idempotentny konsument zdarzeń RabbitMQ.
-  - **Mikrousługa 2 — `PAYMENT-SERVICE` ([payment_service/app/main.py](payment_service/app/main.py)):** obsługa taryf minutowych, wycena przejazdów (`GET /payments/quote/{bike_id}`), naliczanie opłat (`POST /payments/charge`) z weryfikacją stanu roweru przez Eurekę oraz publikacja zdarzeń `RideCharged` do RabbitMQ.
+  - **Mikrousługa 1 — `BIKE-RENTAL-SERVICE` ([app/main.py](app/main.py)):** zarządzanie flotą rowerów (`free`, `rented`, `service`), reguła biznesowa wypożyczeń (`409`), trwała baza SQLite, cache-aside w Redis, rejestracja w Eurece oraz idempotentny konsument zdarzeń RabbitMQ. Endpointy: `GET /bikes`, `GET /bikes/{bike_id}`, `PATCH /bikes/{bike_id}/status`, `GET /bikes/{bike_id}/events`, `POST /bikes/consume-events` oraz wewnętrzne `GET /health` i `GET /ready`.
+  - **Mikrousługa 2 — `PAYMENT-SERVICE` ([payment_service/app/main.py](payment_service/app/main.py)):** obsługa taryf minutowych, wycena przejazdów, naliczanie opłat z weryfikacją stanu roweru przez Eurekę oraz publikacja zdarzeń `RideCharged` do RabbitMQ. Endpointy: `GET /payments/tariffs`, `GET /payments/quote/{bike_id}`, `POST /payments/charge`, `GET /payments/transactions` oraz wewnętrzny `GET /health`.
   - **Infrastruktura i testy:** konfiguracja `eureka-server/`, `gateway/`, pliki `Dockerfile`, `.dockerignore`, `compose.yaml`, 32 testy jednostkowe/komponentowe (`tests/test_*.py`) oraz 7 testów integracyjnych przez bramkę (`tests/integration/test_gateway_integration.py`).
 
 ---
@@ -56,6 +56,10 @@ System wspiera wypożyczanie rowerów miejskich oraz rozliczanie opłat za przej
 | `BIKE-RENTAL-SERVICE` | Zarządzanie flotą rowerów, statusami i historią rozliczonych jazd | SQLite (`/data/app.db`: tabele `bikes`, `processed_events`, `bike_events`) + Redis (`{CACHE_PREFIX}:bike:{id}`) | Zakaz wypożyczenia roweru będącego w naprawie (`service -> rented`) lub już wypożyczonego (`rented -> rented`) |
 | `PAYMENT-SERVICE` | Cenniki, wyceny przejazdów i naliczanie opłat | Pamięć procesu (`app.state.transactions`, stałe taryfy `TARIFF_RATES`) — brak dostępu do bazy wypożyczalni | Zakaz rozliczenia przejazdu dla roweru wycofanego do serwisu (`status == "service"`) |
 
+### Diagram granic kontekstów (DDD) i własności danych
+
+![Granice odpowiedzialności usług (DDD) i własność danych](docs/img/granice-kontekstow-ddd.png)
+
 <details>
 <summary>Rozwiń: analiza architektur (LAB1) oraz porównanie pamięci procesu, SQLite i Redis (LAB2)</summary>
 
@@ -69,8 +73,83 @@ System wspiera wypożyczanie rowerów miejskich oraz rozliczanie opłat za przej
 | **Baza danych** | Wspólna baza | Logiczny podział tabel | Osobna własność danych (`Database per Service`) |
 | **Awaria procesu** | Wyłącza cały system | Wyłącza cały system | Izolowana do usługi (zależności obsługiwane kontrolowanym `503` / kolejką) |
 
-1. **Dlaczego usługi nie są tylko klasami lub modułami?** Każda ma własną fabrykę `create_app()`, własny cykl życia `lifespan`, własny obraz kontenerowy i może być restartowana niezależnie (`docker compose restart payment-service`).
-2. **Czy w tym problemie mikroserwisy są uzasadnione?** Dla małego prototypu o dwóch zasobach wystarczyłby modularny monolit, lecz przy rozwoju systemu miejskiego rozdzielenie szybkich odczytów/blokad floty rowerów od rozliczeń finansowych (różna dynamika zmian, bezpieczeństwo, komunikacja zdarzeniowa) ma praktyczne uzasadnienie.
+1. **Dlaczego usługi mogą być mikroserwisami?** Każda ma wyznaczoną, spójną granicę biznesową (DDD), własny model i magazyn danych, niezależny kontrakt HTTP/AMQP oraz działa jako osobny proces/kontener bez współdzielenia pamięci ani tabel.
+2. **Dlaczego usługi nie są tylko klasami lub modułami?** Każda posiada własną fabrykę `create_app()`, osobny cykl życia `lifespan`, własny port, osobny obraz `Dockerfile` i może być restartowana oraz wdrażana niezależnie (np. `docker compose restart payment-service`).
+3. **Jak wyglądałby system jako monolit?** Obsługa floty rowerów i rozliczeń płatniczych działałaby w jednym procesie FastAPI ze wspólną bazą danych, a naliczenie opłaty i zwolnienie roweru odbywałoby się przez bezpośrednie wywołania metod w pamięci zamiast wywołań HTTP przez Eurekę i zdarzeń w RabbitMQ.
+4. **Co zmieniło się po podzieleniu systemu na mikroserwisy?** Doszły osobne procesy/kontenery, własność danych (*Database per Service*), komunikacja sieciowa (REST + AMQP), rejestr usług Eureka, bramka API Gateway oraz brak wspólnych transakcji bazodanowych między usługami (zastąpionych spójnością ostateczną i choreografią Sagi).
+5. **Jakie koszty wprowadza komunikacja sieciowa?** Większe opóźnienia (narzut TCP/HTTP/AMQP i serializacji JSON), ryzyko czasowej niedostępności odbiorcy lub brokera, konieczność konfiguracji timeoutów, mapowania błędów (`502`/`503`), ręcznych potwierdzeń `ACK`/`NACK`, idempotentności konsumenta po `event_id` oraz utrzymania wielu kontenerów.
+6. **Czy w tym problemie mikroserwisy są rzeczywiście uzasadnione?** Dla małego prototypu o dwóch zasobach na starcie prostszy w utrzymaniu byłby modularny monolit, lecz przy rozwoju systemu miejskiego rozdzielenie szybkich operacji blokowania floty rowerów od rozliczeń finansowych (inna dynamika zmian, bezpieczeństwo, komunikacja zdarzeniowa) ma praktyczne uzasadnienie.
+
+##### Wariant A — Monolit (LAB1)
+
+```mermaid
+flowchart TB
+    Client["Klient (HTTP)"]
+
+    subgraph Process["Jeden proces aplikacji (Monolit)"]
+        Bikes["Obsługa wypożyczeń rowerów"]
+        Payments["Obsługa płatności i taryf"]
+        Users["Użytkownicy i powiadomienia"]
+        Payments -->|"wywołanie funkcji w kodzie"| Bikes
+    end
+
+    DB[("Jedna wspólna baza danych")]
+
+    Client -->|"HTTP"| Process
+    Process --> DB
+```
+
+##### Wariant B — Modularny monolit (LAB1)
+
+```mermaid
+flowchart TB
+    Client["Klient (HTTP)"]
+
+    subgraph Process["Jeden proces aplikacji (Modularny monolit)"]
+        subgraph ModA["Moduł Bike Rental"]
+            A1["Logika floty i reguła wypożyczeń"]
+        end
+        subgraph ModB["Moduł Payment"]
+            B1["Taryfy, wyceny i transakcje"]
+        end
+        B1 -->|"wywołanie interfejsu modułu w kodzie"| A1
+    end
+
+    DB[("Wspólna baza danych (logiczny podział tabel)")]
+
+    Client -->|"HTTP"| Process
+    ModA --> DB
+    ModB --> DB
+```
+
+##### Wariant C — Mikrousługi (LAB1)
+
+```mermaid
+flowchart TB
+    Client["Klient (HTTP)"]
+    GW["API Gateway (:8080)"]
+
+    subgraph ProcA["Proces 1: BIKE-RENTAL-SERVICE (:8101)"]
+        S1["Zarządzanie flotą rowerów"]
+    end
+
+    subgraph ProcB["Proces 2: PAYMENT-SERVICE (:8102)"]
+        S2["Taryfy, wyceny i rozliczenia"]
+    end
+
+    DBA[("Bike DB (SQLite) + Redis")]
+    DBB[("Własny magazyn płatności")]
+    RMQ["RabbitMQ (RideCharged)"]
+
+    Client -->|"HTTP"| GW
+    GW -->|"HTTP"| S1
+    GW -->|"HTTP"| S2
+    S2 -->|"HTTP (Eureka)"| S1
+    S2 -.->|"AMQP"| RMQ
+    RMQ -.->|"AMQP"| S1
+    S1 --> DBA
+    S2 --> DBB
+```
 
 #### Porównanie pamięci procesu (LAB1), SQLite i Redis (LAB2)
 
@@ -89,6 +168,10 @@ System wspiera wypożyczanie rowerów miejskich oraz rozliczanie opłat za przej
 ---
 
 ## 3. Architektura systemu i konfiguracja kontenerowa (LAB1–LAB6)
+
+### Diagram architektury kontenerowej i sieciowej
+
+![Architektura kontenerowa i sieciowa całego systemu](docs/img/architektura-kontenerowa.png)
 
 ### Tabela kontenerów w `compose.yaml`
 
@@ -155,6 +238,21 @@ Modele Pydantic ([app/models.py](app/models.py)): `BikeSchema(id: str[3..10], mo
 <details>
 <summary>Przykładowe żądania, odpowiedzi JSON i formaty błędów dla BIKE-RENTAL-SERVICE</summary>
 
+- **`GET /api/bikes`** (`200 OK`, nagłówek `X-Gateway: lab4`; gdy brak rekordów zwraca `200 OK` i pustą tablicę `[]`):
+  ```json
+  [
+    {
+      "id": "BIKE-01",
+      "model": "Veturilo Standard",
+      "status": "free"
+    },
+    {
+      "id": "BIKE-02",
+      "model": "Veturilo E-Bike",
+      "status": "service"
+    }
+  ]
+  ```
 - **`GET /api/bikes/BIKE-01`** (`200 OK`, nagłówki `X-Gateway: lab4`, `X-Cache: MISS` lub `HIT` lub `BYPASS`):
   ```json
   {
@@ -214,6 +312,17 @@ Modele Pydantic ([payment_service/app/models.py](payment_service/app/models.py))
 <details>
 <summary>Przykładowe żądania i odpowiedzi JSON dla PAYMENT-SERVICE</summary>
 
+- **`GET /api/payments/tariffs`** (`200 OK`, nagłówek `X-Gateway: lab4`):
+  ```json
+  {
+    "currency": "PLN",
+    "unlock_fee": 2.0,
+    "rates_per_minute": {
+      "standard": 0.5,
+      "ebike": 0.8
+    }
+  }
+  ```
 - **`GET /api/payments/quote/BIKE-01?duration_minutes=20`** (`200 OK`):
   ```json
   {
@@ -244,6 +353,22 @@ Modele Pydantic ([payment_service/app/models.py](payment_service/app/models.py))
       "status": "completed"
     }
     ```
+- **`GET /api/payments/transactions`** (`200 OK`, nagłówek `X-Gateway: lab4`; przed pierwszym rozliczeniem zwraca `[]`):
+  ```json
+  [
+    {
+      "transaction_id": "tx_0001",
+      "user_id": "usr_99",
+      "bike_id": "BIKE-01",
+      "bike_model": "Veturilo Standard",
+      "duration_minutes": 15,
+      "tariff": "standard",
+      "amount": 9.5,
+      "currency": "PLN",
+      "status": "completed"
+    }
+  ]
+  ```
 - **Mapowanie błędów zależności w `_fetch_bike_details`:**
   - `404 Not Found` gdy wypożyczalnia nie znalazła roweru,
   - `409 Conflict` w `/charge` gdy rower ma status `"service"`,
@@ -258,6 +383,10 @@ Modele Pydantic ([payment_service/app/models.py](payment_service/app/models.py))
 - **Klucz i TTL:** adapter `JsonCache` ([app/cache.py](app/cache.py)) buduje klucz `{CACHE_PREFIX}:bike:{bike_id}` (w `compose.yaml`: `lab6:bike-rental-service:bike:BIKE-01`) z czasem życia `CACHE_TTL_SECONDS=60` (`SETEX`).
 - **Unieważnianie:** klucz jest usuwany (`DEL`) po udanym `COMMIT` w SQLite zarówno przy ręcznym `PATCH /bikes/{bike_id}/status`, jak i po przetworzeniu zdarzenia `RideCharged` przez konsumenta RabbitMQ.
 - **Odporność na awarie (`BYPASS`):** klient Redis ma ustawione `socket_connect_timeout=0.5`, `socket_timeout=0.5` oraz `Retry(NoBackoff(), 0)`. Wyjątki `GET`/`SETEX`/`DEL` nie przerywają odczytu ani zatwierdzonego zapisu w SQLite — endpoint zwraca wtedy nagłówek `X-Cache: BYPASS`.
+
+### Diagram sekwencji przepływu synchronicznego
+
+![Przepływ synchroniczny: API Gateway, Eureka, Redis i SQLite](docs/img/przeplyw-synchroniczny.png)
 
 ---
 
@@ -300,6 +429,10 @@ Zamiast sprzężenia czasowego (bezpośredniej modyfikacji bazy wypożyczalni pr
 - **Idempotentność po `event_id`:** przed zmianą stanu w bazie `BikeRepository.apply_ride_charged_event()` ([app/repository.py](app/repository.py)) sprawdza obecność `event_id` w tabeli `processed_events`. Powtórne dostarczenie tej samej wiadomości (np. po restarcie lub zerwaniu sieci przed `ACK`) pomija ponowny zapis w `bike_events` i zwraca `False`, a broker bezpiecznie potwierdza duplikat przez `basic_ack`.
 - **Prawo Postela (*Tolerant Reader*):** konsument pobiera wyłącznie potrzebne pola (`event_id`, `bike_id`, opcjonalnie metadane jazdy) i ignoruje nieznane pola dodatkowe.
 - **Unieważnienie cache po konsumpcji:** jeśli zdarzenie zostało zaaplikowane (`applied == True`), `handle_ride_charged` wywołuje `app.state.cache.delete(bike_id)` po zatwierdzeniu transakcji w SQLite, aby kolejny odczyt przez bramkę zwrócił świeży stan `"free"` (`X-Cache: MISS`).
+
+### Diagram sekwencji przepływu asynchronicznego
+
+![Przepływ asynchroniczny: RabbitMQ, idempotentny konsument i unieważnienie Redis](docs/img/przeplyw-asynchroniczny.png)
 
 ---
 
@@ -365,6 +498,9 @@ python -m venv .venv
 
 # 2. Testy integracyjne przez uruchomioną bramkę kontenerową (:8080)
 .\.venv\Scripts\python.exe -m pytest tests/integration/test_gateway_integration.py -v
+
+# 3. Pełny zestaw naraz wymaga działającego `docker compose up -d` na porcie :8080)
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
 ### 4. Zatrzymanie środowiska
@@ -389,11 +525,31 @@ docker compose down -v
 | **LAB2** | *Cache-aside* (`MISS -> HIT`), `TTL`, awaria Redis (`BYPASS`) i *stale cache* | Wywołania `GET /bikes/BIKE-01`, zapis `PATCH`, wyłączenie Redis (`BYPASS`) oraz symulacja błędu `DEL` | Przy HIT `repository.get` nie jest wywoływane (`calls == 1`); przy awarii Redis API działa dalej z `X-Cache: BYPASS`; nieudany `DEL` pozostawia nieaktualny wpis maks. do końca `TTL=60s` (`test_stale_cache_after_failed_invalidation`) |
 | **LAB3** | Niedostępność usługi zależnej (`BIKE-RENTAL-SERVICE`) | Zatrzymanie `bike-rental-service` (lub błąd `URLError`/`TimeoutError` w testach) i wywołanie `/payments/quote/BIKE-01` | `PAYMENT-SERVICE` zwraca kontrolowany błąd `503 Service Unavailable`, podczas gdy jego `/health` nadal zwraca `200 OK` |
 | **LAB4** | Brak zasobu `404` vs brak trasy `404` vs błędy `409`/`422` przez bramkę | `GET /api/bikes/UNKNOWN`, `GET /not-a-route`, `GET /api/health`, `PATCH` na `BIKE-02` (`409`) i `"destroyed"` (`422`) | Brak zasobu zwraca `404` z nagłówkiem `X-Gateway: lab4`; brak trasy w bramce (`/not-a-route`, `/api/health`) zwraca `404` bez `X-Gateway`; `409` i `422` przechodzą przez bramkę bez zmiany stanu DB |
-| **LAB5** | Buforowanie w kolejce RabbitMQ, duplikat `event_id`, brak publikacji przy `409`/`422`, awaria brokera | Wywołanie `/payments/charge` przed konsumpcją; duplikat `event_id`; niepoprawne żądania `404`/`409`/`422`; wyłączony RabbitMQ | Wiadomość oczekuje w `bike.payment-events` (`Ready: 1`); duplikat `event_id` nie zmienia stanu powtórnie (nawet po restarcie); odrzucone żądania nie publikują zdarzeń; brak brokera daje `503` bez zapisu transakcji |
+| **LAB4** | Zatrzymanie usługi i jej ponowne uruchomienie (odświeżenie rejestru) | Zatrzymanie `payment-service` (oraz osobno `bike-rental-service`), następnie ponowny start usługi przy działającej Eurece i bramce | Podczas zatrzymania `payment-service` jej trasy zwracają `503`/błąd połączenia, a `/api/bikes/...` nadal działa; po restarcie usługi bramka automatycznie przywraca `200 OK` bez restartu `api-gateway` po odświeżeniu kopii rejestru (**ok. 15–30 s**) |
+| **LAB4** | Zatrzymanie samej bramki `api-gateway` | `docker compose stop api-gateway` (lub `Ctrl+C` procesu bramki) przy uruchomionych usługach i Eurece | Klient zewnętrzny na `127.0.0.1:8080` otrzymuje odmowę połączenia TCP (*Connection refused*, brak odpowiedzi HTTP — to nie jest `500` ani `503`), podczas gdy procesy usług wewnętrznych działają dalej |
+| **LAB5** | Buforowanie w kolejce RabbitMQ, duplikat `event_id`, brak publikacji przy `409`/`422`, awaria i wznowienie brokera | Wywołanie `/payments/charge` przed konsumpcją; duplikat `event_id`; niepoprawne żądania `404`/`409`/`422`; `docker compose stop rabbitmq` -> próba `/api/payments/charge` i `/api/bikes/consume-events` -> `docker compose start rabbitmq` | Wiadomość oczekuje w `bike.payment-events` (`Ready: 1`); duplikat `event_id` nie zmienia stanu powtórnie (nawet po restarcie); odrzucone żądania nie publikują zdarzeń; wyłączony broker daje `503 Service Unavailable` bez zapisu transakcji, a po wznowieniu (`start rabbitmq`) publikacja i konsumpcja wracają automatycznie bez restartu usług |
 | **LAB6** | Start całego stosu z `compose.yaml` | `docker compose up --build -d`, `docker compose ps` i odczyt `http://127.0.0.1:8761/eureka/apps` | Wszystkie 6 kontenerów w stanie `Up (healthy)`; w Eurece widnieją wyłącznie `bike-rental-service:8101` (`UP`) i `payment-service:8102` (`UP`) |
 | **LAB6** | Izolacja sieciowa usług za bramką (`expose` vs `ports`) | `GET http://127.0.0.1:8080/api/bikes/BIKE-01` vs próba TCP na `127.0.0.1` porty `8101`, `8102`, `6379`, `5672` | Bramka zwróciła `200` z `X-Gateway: lab4`; wszystkie 4 porty wewnętrzne odrzuciły połączenie z hosta (`10061 WSAECONNREFUSED`) |
 | **LAB6** | Trwałość wolumenu po `docker compose down` / `up -d` | `PATCH /api/bikes/BIKE-01/status` (`rented`), `docker compose down`, `docker compose up -d`, `GET /api/bikes/BIKE-01` i `.../events` | Po odtworzeniu kontenerów `GET /api/bikes/BIKE-01` zwróciło `200`, `X-Cache: MISS`, `status: "rented"`, a `events` zachowało historię |
 | **LAB6** | Restart pojedynczego kontenera usługi | `docker compose restart payment-service`, `docker compose logs --tail=8 payment-service`, `GET /api/payments/quote/BIKE-01?duration_minutes=15` | Kontener podniósł się niezależnie (`Uvicorn running on http://0.0.0.0:8102`) i obsłużył wycenę przez bramkę (`200`, `9.5 PLN`) |
+
+### Zrzuty ekranu potwierdzające działanie systemu
+
+- **Panel Eureka (`http://127.0.0.1:8761/`) — obie usługi zarejestrowane jako `UP` pod nazwami kontenerowymi:**
+
+  ![Widok zarejestrowanych usług w panelu Eureka](docs/img/eureka-up.png)
+
+- **Panel RabbitMQ Management (`http://127.0.0.1:15672/#/queues`) — trwała kolejka `bike.payment-events` (`D`) z oczekującą wiadomością (`Ready: 1`):**
+
+  ![Trwała kolejka bike.payment-events w panelu RabbitMQ Management](docs/img/rabbitmq-queues.png)
+
+- **Status kontenerów i izolacji portów (`docker compose ps` — wszystkie 6 kontenerów `Up (healthy)`):**
+
+  ![Status 6 zdrowych kontenerów i portów w docker compose ps](docs/img/docker-ps.png)
+
+- **Wynik pełnego zestawu testów automatycznych (`pytest -q` — `39 passed`):**
+
+  ![Wynik testów automatycznych pytest](docs/img/docker-ps-pytest.png)
 
 ### Ograniczenia rozwiązania
 
